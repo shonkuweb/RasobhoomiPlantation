@@ -411,3 +411,83 @@ for (const kind of ['paid', 'pending']) {
         assert.equal(f.calls.filter(([, , media]) => media).length, 2);
     });
 }
+
+test('startComms race retries once and persistent startComms triggers reconnect and halts batch', async t => {
+    const f = await fixture(t, { send: async (jid, text, media, opts) => ({ success: true, messageId: opts.messageId, to: jid }) });
+    await f.connect();
+
+    // Case 1: transient sendIq called before startComms recovers on retry
+    let attempts = 0;
+    f.clients[0].getNumberId = async number => {
+        attempts++;
+        if (attempts === 1) throw new Error('[comms] sendIq called before startComms');
+        return { $1: `${number}@c.us` }; // Also verifies $1 compatibility
+    };
+    const resolving = f.api.resolveWhatsAppJid('9000000001');
+    for (let i = 0; i < 5 && attempts < 2; i++) {
+        await settle();
+        for (const [id, timer] of f.timers) {
+            if (timer.ms === 1500) { f.timers.delete(id); timer.fn(); }
+        }
+    }
+    assert.equal(await resolving, '919000000001@c.us');
+    assert.equal(f.api.getWhatsAppStatus().status, 'CONNECTED');
+
+    // Case 2: persistent startComms failure schedules reconnect and stops draining remaining jobs
+    f.clients[0].getNumberId = async () => {
+        throw new Error('[comms] sendIq called before startComms');
+    };
+    await f.api.sendOrderPaymentNotification(order);
+    await f.api.sendOrderPaymentNotification({ ...order, id: 'TEST_ONLY_2' });
+    const draining = f.queues[0].flush();
+    for (let i = 0; i < 10; i++) {
+        await settle();
+        for (const [id, timer] of f.timers) {
+            if (timer.ms === 1500) { f.timers.delete(id); timer.fn(); }
+        }
+    }
+    await draining;
+    assert.equal(f.api.getWhatsAppStatus().status, 'DISCONNECTED');
+    assert.match(f.api.getWhatsAppStatus().lastError, /Comms/i);
+    assert.equal(f.queues[0].jobs.get(`paid:${order.id}`).attempts, 1);
+    assert.equal(f.queues[0].jobs.get('paid:TEST_ONLY_2').attempts, 0);
+});
+
+test('DuplicateMessageError rotates unacknowledged messageId and delivers once', async t => {
+    const usedIds = [];
+    const f = await fixture(t, {
+        send: async (jid, text, media, opts) => {
+            usedIds.push({ jid, media: Boolean(media), messageId: opts.messageId });
+            if (jid === admin && media && usedIds.filter(u => u.jid === admin && u.media).length === 1) {
+                return { success: false, duplicateUnacked: true, error: 'DuplicateMessageError: previous attempt left unacknowledged local message' };
+            }
+            return { success: true, messageId: `${jid}_${opts.messageId}`, to: jid, ack: 2 };
+        }
+    });
+    await f.connect();
+    await f.api.sendOrderPaymentNotification(order);
+    await f.queues[0].flush();
+
+    assert.equal(f.api.getWhatsAppStatus().pendingNotifications, 0);
+    const adminPdfAttempts = usedIds.filter(u => u.jid === admin && u.media);
+    assert.equal(adminPdfAttempts.length, 2);
+    assert.notEqual(adminPdfAttempts[0].messageId, adminPdfAttempts[1].messageId);
+});
+
+test('customSendWhatsAppMessage aborts before addAndSendMsgToChat on startComms error and rejects ack 0 duplicate stubs', async t => {
+    const b1 = browserFixture({ existingAck: 0 });
+    const f1 = await fixture(t, b1);
+    await f1.connect();
+    await assert.rejects(f1.api.safeSendMessage(customer, 'test', { messageId: 'STUCK-ID' }), /DuplicateMessageError/);
+    assert.equal(b1.messages.length, 0);
+
+    const b2 = browserFixture();
+    b2.browserModules.WAWebQueryExistsJob.queryWidExists = async () => {
+        throw new Error('[comms] sendIq called before startComms');
+    };
+    const f2 = await fixture(t, b2);
+    await f2.connect();
+    await assert.rejects(f2.api.safeSendMessage(customer, 'test'), /sendIq called before startComms/);
+    assert.equal(b2.messages.length, 0);
+    assert.equal(f2.api.getWhatsAppStatus().status, 'DISCONNECTED');
+});

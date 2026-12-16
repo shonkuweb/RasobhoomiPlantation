@@ -104,6 +104,72 @@ let reconnectTimer = null;
 let lifecycleTask = null;
 let stopping = false;
 
+function getSerializedId(idObj) {
+    return idObj?._serialized || idObj?.$1 || null;
+}
+
+function isCommsError(error) {
+    const msg = String(error?.message || error || '');
+    return /sendIq called before startComms|startComms|castStanza|stopComms|Execution context was destroyed|Target closed|Session closed|Protocol error/i.test(msg);
+}
+
+function isDuplicateMessageError(error) {
+    const msg = `${error?.name || ''} ${error?.message || error || ''}`;
+    return /DuplicateMessageError/i.test(msg);
+}
+
+async function ensureWhatsAppCommsReady({ waitMs = 8000 } = {}) {
+    if (!client?.pupPage) return;
+    const activeClient = client;
+    const deadline = Date.now() + waitMs;
+    let triedSocketReconnect = false;
+
+    while (true) {
+        if (client !== activeClient || stopping) {
+            const err = new Error('WhatsApp session is restarting');
+            err.commsNotReady = true;
+            throw err;
+        }
+        const socketStatus = await withTimeout(
+            activeClient.pupPage.evaluate(() => {
+                try {
+                    const Socket = window.require?.('WAWebSocketModel')?.Socket;
+                    if (!Socket) return { available: false };
+                    return {
+                        available: true,
+                        state: Socket.state ?? null,
+                        hasSynced: Boolean(Socket.hasSynced),
+                        canReconnect: typeof Socket.reconnect === 'function'
+                    };
+                } catch {
+                    return { available: false };
+                }
+            }),
+            5000,
+            'WhatsApp socket check timed out'
+        ).catch(() => ({ available: false }));
+
+        if (!socketStatus?.available) return;
+        if (socketStatus.state === 'CONNECTED' && socketStatus.hasSynced) return;
+
+        if (socketStatus.state === 'TIMEOUT' && socketStatus.canReconnect && !triedSocketReconnect) {
+            triedSocketReconnect = true;
+            await activeClient.pupPage.evaluate(() => {
+                try { window.require?.('WAWebSocketModel')?.Socket?.reconnect?.(); } catch {}
+            }).catch(() => {});
+        }
+
+        if (Date.now() >= deadline) {
+            const reason = `WhatsApp Comms not ready (Socket state: ${socketStatus.state || 'unknown'}, synced: ${socketStatus.hasSynced})`;
+            scheduleReconnect(activeClient, reason);
+            const err = new Error(reason);
+            err.commsNotReady = true;
+            throw err;
+        }
+        await new Promise(resolve => setTimeout(resolve, 600));
+    }
+}
+
 function getOutbox() {
     if (!outbox) {
         outbox = new WhatsAppOutbox({
@@ -114,7 +180,7 @@ function getOutbox() {
                 const messages = window.require('WAWebCollections').Msg;
                 const loaded = await messages.getMessagesById(messageIds);
                 return messageIds.map(id => {
-                    const message = messages.get(id) || loaded?.messages?.find(item => item.id?._serialized === id);
+                    const message = messages.get(id) || loaded?.messages?.find(item => (item.id?._serialized || item.id?.$1) === id);
                     return { id, ack: message?.ack };
                 });
             }, ids), 10000, 'WhatsApp receipt lookup timed out')
@@ -130,7 +196,7 @@ function notificationTargets(job) {
     if (job.kind !== 'status') {
         const adminPhone = process.env.ADMIN_WHATSAPP || process.env.ADMIN_PHONE || process.env.NOTIFICATION_NUMBER;
         targets.push({ role: 'admin', phone: adminPhone || DEFAULT_NOTIFICATION_NUMBER });
-        const selfJid = client?.info?.wid?._serialized;
+        const selfJid = getSerializedId(client?.info?.wid);
         if (!adminPhone && selfJid && selfJid !== formatWhatsAppJid(DEFAULT_NOTIFICATION_NUMBER)) {
             targets.push({ role: 'admin', jid: selfJid });
         }
@@ -139,6 +205,25 @@ function notificationTargets(job) {
         textId: randomBytes(16).toString('hex').toUpperCase(),
         pdfId: randomBytes(16).toString('hex').toUpperCase()
     }));
+}
+
+async function sendWithDuplicateIdRecovery(target, idField, sendFn, checkpoint) {
+    try {
+        return await sendFn(target[idField]);
+    } catch (error) {
+        if (error.commsNotReady || isCommsError(error)) {
+            error.commsNotReady = true;
+            throw error;
+        }
+        if (error.isDuplicateMessage || isDuplicateMessageError(error)) {
+            // Only reached when customSendWhatsAppMessage verified the existing local
+            // stub is unacknowledged (ack < 1), so rotate the messageId and retry once.
+            target[idField] = randomBytes(16).toString('hex').toUpperCase();
+            checkpoint();
+            return await sendFn(target[idField]);
+        }
+        throw error;
+    }
 }
 
 async function deliverQueuedNotification(job, checkpoint) {
@@ -160,7 +245,12 @@ async function deliverQueuedNotification(job, checkpoint) {
                 : job.kind === 'paid'
                     ? (target.role === 'customer' ? buildCustomerOrderMessage(job.order) : buildOrderNotificationMessage(job.order))
                     : (target.role === 'customer' ? buildCustomerPendingOrderMessage(job.order) : buildPendingPaymentNotificationMessage(job.order));
-            const sent = await safeSendMessage(target.jid, message, { messageId: target.textId });
+            const sent = await sendWithDuplicateIdRecovery(
+                target,
+                'textId',
+                (messageId) => safeSendMessage(target.jid, message, { messageId }),
+                checkpoint
+            );
             target.textMessageId = sent.messageId;
             target.textAck = Math.max(target.textAck || 0, sent.ack || 0);
             target.textSent = true;
@@ -169,6 +259,10 @@ async function deliverQueuedNotification(job, checkpoint) {
         } catch (error) {
             if (error.outboxStorageError) throw error;
             target.lastError = error.message;
+            if (error.commsNotReady || isCommsError(error)) {
+                error.commsNotReady = true;
+                throw error;
+            }
         }
     }
     let pdfBuffer;
@@ -180,7 +274,12 @@ async function deliverQueuedNotification(job, checkpoint) {
             if (!pdfBuffer?.length) throw new Error('Invoice PDF generation returned no document');
             await new Promise(resolve => setTimeout(resolve, 1200));
             if (job.cancelled) return;
-            const sent = await sendInvoiceDocument(target.jid, pdfBuffer, job.order.id, target.pdfId);
+            const sent = await sendWithDuplicateIdRecovery(
+                target,
+                'pdfId',
+                (messageId) => sendInvoiceDocument(target.jid, pdfBuffer, job.order.id, messageId),
+                checkpoint
+            );
             target.pdfMessageId = sent.messageId;
             target.pdfAck = Math.max(target.pdfAck || 0, sent.ack || 0);
             target.pdfSent = true;
@@ -189,6 +288,10 @@ async function deliverQueuedNotification(job, checkpoint) {
         } catch (error) {
             if (error.outboxStorageError) throw error;
             target.lastError = error.message;
+            if (error.commsNotReady || isCommsError(error)) {
+                error.commsNotReady = true;
+                throw error;
+            }
         }
     }
     const incomplete = job.targets.filter(target => !target.textSent || !target.pdfSent);
@@ -279,16 +382,37 @@ export async function resolveWhatsAppJid(phone) {
     if (!client) return rawJid;
 
     const cleaned = rawJid.replace('@c.us', '');
-    try {
-        const contact = await withTimeout(client.getNumberId(cleaned), 10000, 'WhatsApp recipient lookup timed out');
+    const activeClient = client;
+
+    const lookup = async () => {
+        const contact = await withTimeout(activeClient.getNumberId(cleaned), 10000, 'WhatsApp recipient lookup timed out');
         if (!contact) throw new Error('Recipient is not registered on WhatsApp');
-        if (contact && contact._serialized) {
-            return contact._serialized;
-        }
+        const resolvedId = getSerializedId(contact);
+        return resolvedId || rawJid;
+    };
+
+    try {
+        await ensureWhatsAppCommsReady({ waitMs: 8000 });
+        return await lookup();
     } catch (e) {
+        if (e.commsNotReady || isCommsError(e)) {
+            // Handle brief post-ready window where startComms is still completing
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            try {
+                await ensureWhatsAppCommsReady({ waitMs: 5000 });
+                return await lookup();
+            } catch (retryErr) {
+                if (retryErr.commsNotReady || isCommsError(retryErr)) {
+                    scheduleReconnect(activeClient, `WhatsApp Comms unavailable (${retryErr.message})`);
+                    const wrapped = new Error(`Could not resolve WhatsApp recipient ${cleaned}: ${retryErr.message}`);
+                    wrapped.commsNotReady = true;
+                    throw wrapped;
+                }
+                throw new Error(`Could not resolve WhatsApp recipient ${cleaned}: ${retryErr.message}`);
+            }
+        }
         throw new Error(`Could not resolve WhatsApp recipient ${cleaned}: ${e.message}`);
     }
-    return rawJid;
 }
 
 /**
@@ -337,6 +461,7 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
             const MeUser = window.require('WAWebUserPrefsMeUser');
             const MsgKey = window.require('WAWebMsgKey');
             const Ephemeral = window.require('WAWebGetEphemeralFieldsMsgActionsUtils');
+            const getId = (obj) => obj?._serialized || obj?.$1 || null;
 
             // Step 1: Ensure JID formatting
             let jidString = target;
@@ -356,7 +481,12 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
                 if (existRes && existRes.wid) {
                     serverWid = existRes.wid;
                 }
-            } catch (queryErr) {}
+            } catch (queryErr) {
+                const qMsg = String(queryErr?.message || queryErr || '');
+                if (/sendIq called before startComms|startComms|castStanza|stopComms/i.test(qMsg)) {
+                    return { success: false, commsNotReady: true, error: qMsg };
+                }
+            }
 
             // Step 3: Resolve or create the Chat model
             let chat = null;
@@ -390,7 +520,7 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
             if (!chat?.id) {
                 return {
                     success: false,
-                    error: `Could not initialize chat for recipient ${target} (Server WID: ${serverWid?._serialized || serverWid})`
+                    error: `Could not initialize chat for recipient ${target} (Server WID: ${getId(serverWid) || serverWid})`
                 };
             }
 
@@ -408,10 +538,22 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
                 selfDir: 'out',
             });
 
+            const msgIdStr = getId(newMsgKey);
+
             // A retry uses the persisted message key. Never resend a message already acknowledged.
-            const existing = Collections.Msg.get(newMsgKey._serialized);
-            if (existing && existing.ack >= 1) {
-                return { success: true, messageId: newMsgKey._serialized, to: chat.id._serialized, ack: existing.ack };
+            let existing = msgIdStr ? Collections.Msg.get(msgIdStr) : null;
+            if (!existing && msgIdStr && typeof Collections.Msg.find === 'function') {
+                existing = await Collections.Msg.find(msgIdStr).catch(() => null);
+            }
+            if (existing) {
+                if (existing.ack >= 1) {
+                    return { success: true, messageId: msgIdStr, to: getId(chat.id), ack: existing.ack };
+                }
+                return {
+                    success: false,
+                    duplicateUnacked: true,
+                    error: 'DuplicateMessageError: previous attempt left unacknowledged local message'
+                };
             }
             // Step 5: Process media if sending document/image
             let mediaOptions = {};
@@ -469,16 +611,20 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
 
             return {
                 success: true,
-                messageId: newMsgKey._serialized,
-                to: chat.id._serialized,
-                ack: Collections.Msg.get(newMsgKey._serialized)?.ack || 0
+                messageId: msgIdStr,
+                to: getId(chat.id),
+                ack: Collections.Msg.get(msgIdStr)?.ack || 0
             };
         } catch (unhandledErr) {
+            const errMsg = (unhandledErr && unhandledErr.message) ? unhandledErr.message : String(unhandledErr);
+            const errName = unhandledErr?.name || 'Error';
             return {
                 success: false,
-                error: (unhandledErr && unhandledErr.message) ? unhandledErr.message : String(unhandledErr),
+                error: errMsg,
                 dispatched,
-                name: unhandledErr?.name || 'Error',
+                commsNotReady: /sendIq called before startComms|startComms|castStanza|stopComms/i.test(errMsg),
+                duplicateUnacked: /DuplicateMessageError/i.test(`${errName} ${errMsg}`),
+                name: errName,
                 stack: unhandledErr?.stack || null
             };
         }
@@ -488,6 +634,8 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
         const detail = evalResult?.error || evalResult?.name || 'Unknown browser evaluation error';
         const error = new Error(detail);
         error.dispatched = Boolean(evalResult?.dispatched);
+        error.commsNotReady = Boolean(evalResult?.commsNotReady) || isCommsError(detail);
+        error.isDuplicateMessage = Boolean(evalResult?.duplicateUnacked) || isDuplicateMessageError(detail);
         throw error;
     }
 
@@ -499,16 +647,31 @@ export async function customSendWhatsAppMessage(targetId, content, options = {})
  * Uses one dispatcher; a failed or uncertain send is never retried by a second sender.
  */
 export async function safeSendMessage(jid, content, options = {}) {
-    if (!client || connectionState !== 'CONNECTED') throw new Error('WhatsApp is not connected');
+    if (!client || connectionState !== 'CONNECTED') {
+        const err = new Error('WhatsApp is not connected');
+        err.commsNotReady = true;
+        throw err;
+    }
     if (!jid) throw new Error('WhatsApp recipient is missing');
+    const activeClient = client;
+    await ensureWhatsAppCommsReady({ waitMs: 8000 });
     await ensureMediaPatchApplied();
     // A timeout is an unknown delivery outcome, never proof of success. The outbox
     // retains the same message ID for the next attempt instead of firing a second sender.
-    const result = await withTimeout(
-        customSendWhatsAppMessage(jid, content, options),
-        60000,
-        'WhatsApp send timed out; delivery was not confirmed'
-    );
+    let result;
+    try {
+        result = await withTimeout(
+            customSendWhatsAppMessage(jid, content, options),
+            60000,
+            'WhatsApp send timed out; delivery was not confirmed'
+        );
+    } catch (error) {
+        if (error.commsNotReady || isCommsError(error)) {
+            error.commsNotReady = true;
+            scheduleReconnect(activeClient, `WhatsApp Comms unavailable (${error.message})`);
+        }
+        throw error;
+    }
     if (!result?.success || !result.messageId) throw new Error('WhatsApp returned no confirmed message');
     console.log(`[WHATSAPP] Send confirmed for ${jid} (ID: ${result.messageId})`);
     return result;
@@ -731,11 +894,21 @@ export function initWhatsApp() {
             await ensureMediaPatchApplied();
             if (client === instance && connectionState === 'CONNECTED') getOutbox().kick(true);
         });
+        instance.on('change_state', state => {
+            if (client !== instance || stopping) return;
+            console.log(`[WHATSAPP] Socket state changed: ${state}`);
+            if (state === 'CONNECTED') {
+                lastEngineError = null;
+                if (connectionState === 'CONNECTED') getOutbox().kick(true);
+            } else if (['CONFLICT', 'OPENING', 'PAIRING', 'TIMEOUT'].includes(state)) {
+                lastEngineError = `WhatsApp socket state: ${state}`;
+            }
+        });
         instance.on('auth_failure', reason => scheduleReconnect(instance, `Authentication failed: ${reason}`));
         instance.on('disconnected', reason => scheduleReconnect(instance, reason));
         instance.on('message_ack', (message, ack) => {
             if (client !== instance || stopping) return;
-            try { outbox?.recordAcknowledgement(message.id?._serialized, ack); }
+            try { outbox?.recordAcknowledgement(getSerializedId(message.id), ack); }
             catch (error) { console.error('[WHATSAPP] Could not save delivery receipt:', error); }
         });
         instance.initialize().then(() => {

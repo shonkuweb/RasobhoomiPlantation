@@ -145,3 +145,21 @@ test('delivery receipts missed during downtime are reconciled without resending'
     assert.ok(restored.jobs.get('paid:receipts').deliveredAt);
     assert.equal(restored.jobs.get('paid:receipts').order, undefined);
 });
+
+test('drain stops batch immediately when commsNotReady is thrown', async t => {
+    const calls = [];
+    const { queue } = fixture(t, {
+        deliver: async job => {
+            calls.push(job.id);
+            const err = new Error('sendIq called before startComms');
+            err.commsNotReady = true;
+            throw err;
+        }
+    });
+    queue.enqueue('paid:comms1', {});
+    queue.enqueue('paid:comms2', {});
+    await queue.flush();
+    assert.deepEqual(calls, ['paid:comms1']);
+    assert.equal(queue.jobs.get('paid:comms1').attempts, 1);
+    assert.equal(queue.jobs.get('paid:comms2').attempts, 0);
+});

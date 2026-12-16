@@ -138,6 +138,7 @@ export class WhatsAppOutbox {
                 job.nextAttemptAt = this.now() + Math.min(300000, 30000 * 2 ** Math.min(job.attempts - 1, 4));
                 this.save();
                 this.logger.warn(`[WHATSAPP OUTBOX] ${job.id} queued for retry: ${error.message}`);
+                if (error.commsNotReady || !this.isReady()) break;
             }
         }
     }

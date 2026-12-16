@@ -29,8 +29,10 @@ try {
 
         // Fix 2: Wait briefly for Msg.get so sendMessage does not resolve to undefined
         if (!content.includes('waitForSentMsg')) {
-            const target2 = `return window\n            .require('WAWebCollections')\n            .Msg.get(newMsgKey._serialized);`;
-            const replacement2 = `let _sentMsg = window.require('WAWebCollections').Msg.get(newMsgKey._serialized);\n        if (!_sentMsg) {\n            for (let i = 0; i < 5; i++) {\n                await new Promise(r => setTimeout(r, 100));\n                _sentMsg = window.require('WAWebCollections').Msg.get(newMsgKey._serialized);\n                if (_sentMsg) break;\n            }\n        }\n        return _sentMsg || null; // waitForSentMsg`;
+            const target2v8 = `return window\n            .require('WAWebCollections')\n            .Msg.get(newMsgKey._serialized || newMsgKey.$1);`;
+            const target2v7 = `return window\n            .require('WAWebCollections')\n            .Msg.get(newMsgKey._serialized);`;
+            const target2 = content.includes(target2v8) ? target2v8 : target2v7;
+            const replacement2 = `const _sentMsgKey = newMsgKey._serialized || newMsgKey.$1;\n        let _sentMsg = window.require('WAWebCollections').Msg.get(_sentMsgKey);\n        if (!_sentMsg) {\n            for (let i = 0; i < 5; i++) {\n                await new Promise(r => setTimeout(r, 100));\n                _sentMsg = window.require('WAWebCollections').Msg.get(_sentMsgKey);\n                if (_sentMsg) break;\n            }\n        }\n        return _sentMsg || null; // waitForSentMsg`;
             if (content.includes(target2)) {
                 content = content.replace(target2, replacement2);
                 modified = true;
